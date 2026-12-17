@@ -34,6 +34,8 @@ import { ObsidianVaultFileSource } from "./local/obsidian-source";
 import { LocalPathPolicy } from "./local/path-policy";
 import { UserScopeRules } from "./local/user-rules";
 import { LocalInventoryScanner } from "./local/scanner";
+import { LocalHashCacheStore } from "./local/hash-cache-store";
+import { ServerCheckCache } from "./remote/server-check-cache";
 import { LocalInventoryService } from "./local/service";
 import type { LocalInventoryRuntimeSummary, LocalReconcileOutcome } from "./local/types";
 import { LocalInventoryWatcher } from "./local/watcher";
@@ -85,6 +87,10 @@ const AUTO_APPROVE_DELETIONS_MAX_SHARE = 0.1;
 const EMERGENCY_UPLOAD_BATCH = 40;
 
 const FAST_REMOTE_FENCE_MS = 5 * 60_000;
+/** How long a proven root-ETag propagation result is reused across app launches. */
+const FAST_REMOTE_PROBE_TTL_MS = 7 * 24 * 60 * 60_000;
+/** How long a proven conditional-write (If-Match / If-None-Match) result is reused across app launches. */
+const CONDITIONAL_WRITE_PROBE_TTL_MS = 24 * 60 * 60_000;
 
 export default class NyraNextcloudSyncPlugin extends Plugin {
   settings: PluginSettings = { ...DEFAULT_SETTINGS };
@@ -142,6 +148,11 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
   private userRulesSource: PluginSettings | null = null;
   private selectionQueue: Promise<void> = Promise.resolve();
   private localScanner: LocalInventoryScanner | null = null;
+  private hashCacheStore: LocalHashCacheStore | null = null;
+  private serverChecks: ServerCheckCache | null = null;
+  private hashCacheSaveTimer: number | null = null;
+  private hashCacheSavedRevision = -1;
+  private hashCacheSaving: Promise<void> = Promise.resolve();
   stateInitializationError: string | null = null;
   auth!: AuthController;
 
@@ -192,6 +203,7 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
   }
 
   private async initializeRuntimeInBackground(): Promise<void> {
+    const startedAt = Date.now();
     try {
       const healthMonitor = this.healthMonitor;
       if (!healthMonitor) throw new Error("Nextcloud health monitor was not initialized.");
@@ -240,6 +252,14 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
         maxFileBytes: this.effectiveMaxFileBytes()
       });
       this.localScanner = scanner;
+      // Remembered hashes from the previous launch: the first sync only reads files that changed.
+      const hashCacheStore = new LocalHashCacheStore(this.app.vault.adapter, `${getPluginDeviceRuntimeRoot(configDir, this.manifest.id, activeScope)}/local-hash-cache-v1.json`);
+      this.hashCacheStore = hashCacheStore;
+      this.serverChecks = new ServerCheckCache(this.app.vault.adapter, `${getPluginDeviceRuntimeRoot(configDir, this.manifest.id, activeScope)}/server-checks-v1.json`);
+      const rememberedHashes = scanner.importHashCache(await hashCacheStore.load());
+      if (this.shuttingDown) return;
+      this.hashCacheSavedRevision = scanner.hashCacheRevision();
+      scanner.onHashCacheChanged = () => this.scheduleHashCacheSave();
       this.localInventory = new LocalInventoryService(scanner, this.durableState, ledger, this.logger, policy);
       this.planner = new SyncPlannerService(this.durableState, this.logger, (path) => policy.isIncluded(path));
       this.localMutator = new LocalTransactionalMutator(this.app.vault, this.manifest.id, this.logger, activeScope, localReadLimit);
@@ -314,7 +334,7 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
       this.registerLifecycleWakeups();
       this.autoSync.start();
       this.stateInitializationError = null;
-      this.logger.info("state.initialized", { durableState: this.durableState.summary().status });
+      this.logger.info("state.initialized", { durableState: this.durableState.summary().status, rememberedHashes, durationMs: Date.now() - startedAt });
     } catch (error) {
       if (!this.shuttingDown) {
         this.stateInitializationError = errorMessage(error);
@@ -335,6 +355,8 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
     this.auth?.close();
     this.localWatcher?.onunload();
     this.syncWakeLock.release();
+    if (this.hashCacheSaveTimer !== null) window.clearTimeout(this.hashCacheSaveTimer);
+    this.hashCacheSaveTimer = null;
     void this.finishRuntimeShutdown();
     this.logger.info("plugin.unloaded");
   }
@@ -447,7 +469,8 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
   }
 
   async scanLocalVault(): Promise<LocalReconcileOutcome> {
-    return await this.runManualOperation(async () => await this.scanLocalVaultInternal("manual"));
+    // The explicit inventory command is the one place that re-reads and re-hashes every file.
+    return await this.runManualOperation(async () => await this.scanLocalVaultInternal("manual", { trustMetadata: false }));
   }
 
   async buildSyncPlan(): Promise<SyncPlan> {
@@ -459,6 +482,8 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
   }
 
   async runAutoSyncNow(): Promise<AutoSyncCycleResult | null> {
+    // A tap during startup waits for local recovery instead of failing or reporting a false deferral.
+    await this.runtimeInitializationDone;
     if (!this.autoSync) throw new Error(this.stateInitializationError ?? "Auto-sync is unavailable.");
     if (this.operationGuard.isBusy() && !this.operationGuard.isOwnedBy("autosync")) {
       throw new Error("Another sync operation is active. Try again after it finishes.");
@@ -773,14 +798,18 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
     });
   }
 
+  /**
+   * Complete local inventory. By default unchanged files (exact size and mtime, outside the racy
+   * window) keep their remembered hash and a bounded slice of them is re-verified; pass
+   * `trustMetadata: false` to re-read every file.
+   */
   private async scanLocalVaultInternal(reason: string, options?: { trustMetadata: boolean }): Promise<LocalReconcileOutcome> {
     if (this.executionActive) throw new Error("A transactional sync execution is currently active.");
     if (!this.localInventory) throw new Error(this.stateInitializationError ?? "Local inventory is unavailable.");
-    const trust = options?.trustMetadata === true;
-    const outcome = await this.localInventory.scanFull(reason, { trustMetadata: trust });
+    const trust = options?.trustMetadata !== false;
+    const outcome = await this.localInventory.scanFull(reason, { trustMetadata: trust, reverifyBytes: trust ? this.reverifyBytesPerScan() : 0 });
     this.localFactsComplete = outcome.scan.complete;
-    // Only fully hashed scans restart the verification fence.
-    if (outcome.scan.complete && !trust) this.lastFullLocalScanAtMs = Date.now();
+    if (outcome.scan.complete) this.lastFullLocalScanAtMs = Date.now();
     await this.auditConvergence(false);
     return outcome;
   }
@@ -811,7 +840,12 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
     }
     const outcome = await this.scanRemoteVaultInternal();
     const complete = outcome.scan.trust === "authoritative";
-    if (complete && this.settings.fastRemoteCheck && this.fastRemote.capable === null) await this.probeFastRemoteCheck();
+    if (complete && this.settings.fastRemoteCheck && this.fastRemote.capable === null) {
+      const identity = this.serverIdentity(this.settings);
+      const remembered = await this.serverChecks?.get(`fast-remote:${identity}`, FAST_REMOTE_PROBE_TTL_MS).catch(() => null) ?? null;
+      if (remembered !== null && this.serverIdentity(this.settings) === identity) this.fastRemote.capable = remembered;
+      else await this.probeFastRemoteCheck();
+    }
     return complete;
   }
 
@@ -823,6 +857,7 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
     if (this.serverIdentity(this.settings) !== identity) return;
     this.fastRemote.capable = verified;
     this.fastRemote.etag = null; // the probe itself changed the root ETag; the next scan re-baselines it
+    void this.serverChecks?.set(`fast-remote:${identity}`, verified).catch(() => undefined);
     this.logger.info("remote.fast-check", { verified });
     this.purgeProbeTrash();
   }
@@ -1013,9 +1048,16 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
         const capabilityScope = this.syncScopeKey(settings);
         if (this.remoteWriteSafetyError) throw new Error(this.remoteWriteSafetyError);
         if (this.remoteWriteCapabilityScope !== capabilityScope) {
-          await remoteMutator.verifyConditionalWrites(settings.remoteRootPath);
+          // The probe takes dozens of round trips; a recent success for this exact server, account
+          // and folder is reused across app launches, and any contradicting write clears it.
+          const checkKey = `conditional-writes:${this.serverIdentity(settings)}`;
+          const remembered = await this.serverChecks?.get(checkKey, CONDITIONAL_WRITE_PROBE_TTL_MS).catch(() => null) ?? null;
+          if (remembered !== true) {
+            await remoteMutator.verifyConditionalWrites(settings.remoteRootPath);
+            void this.serverChecks?.set(checkKey, true).catch(() => undefined);
+            this.purgeProbeTrash();
+          }
           this.remoteWriteCapabilityScope = capabilityScope;
-          this.purgeProbeTrash();
         }
       }
       const recovery = await remoteMutator.recoverIncompleteTransfers();
@@ -1061,6 +1103,7 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
     } catch (error) {
       if (error instanceof NyraError && error.code === "remote-precondition-unreliable") {
         this.remoteWriteCapabilityScope = null;
+        void this.serverChecks?.forget(`conditional-writes:${this.serverIdentity(settings)}`).catch(() => undefined);
         this.remoteWriteSafetyError = `Remote writes are paused: ${errorMessage(error)} Reload Nyra after the server is fixed to retry the safety check.`;
         throw new Error(this.remoteWriteSafetyError);
       }
@@ -1069,7 +1112,8 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
       try { if (postScan) await this.scanRemoteVaultInternal(); }
       catch (error) { this.logger.warn("apply.post-remote-rescan-failed", { error: errorMessage(error) }); }
       try { if (postScan && this.localInventory) {
-        const outcome = await this.localInventory.scanFull("post-execution");
+        // Files this run wrote carry a new mtime and are read again; unchanged files keep their hash.
+        const outcome = await this.localInventory.scanFull("post-execution", { trustMetadata: true });
         this.localFactsComplete = outcome.scan.complete;
         if (outcome.scan.complete) this.lastFullLocalScanAtMs = Date.now();
       } }
@@ -1558,7 +1602,9 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
 
   private async cleanupFailedRuntimeInitialization(): Promise<void> {
     this.autoSync?.close();
-    this.localWatcher?.onunload();
+    // removeChild unloads the watcher, which also detaches its registered vault listeners.
+    if (this.localWatcher) this.removeChild(this.localWatcher);
+    this.localWatcher = null;
     await this.operationGuard.waitForIdle();
     await this.localInventory?.whenIdle().catch(() => undefined);
     this.localInventory?.close();
@@ -1578,6 +1624,7 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
     await this.localInventory?.whenIdle().catch((error: unknown) => {
       this.logger.warn("lifecycle.local-inventory-drain-failed", { error: errorMessage(error) });
     });
+    await this.saveHashCache();
     this.localInventory?.close();
     this.remoteInventory?.close();
     this.planner?.close();
@@ -1607,11 +1654,41 @@ export default class NyraNextcloudSyncPlugin extends Plugin {
         // mobile platforms may stop JavaScript before asynchronous work finishes.
         void this.localWatcher?.flushPending().then(async () => await this.localInventory?.whenIdle()).catch((error: unknown) => {
           this.logger.debug("lifecycle.local-flush-deferred", { error: errorMessage(error) });
-        });
+        }).then(async () => await this.saveHashCache());
       }
     });
     this.registerDomEvent(window, "focus", wake);
     this.registerDomEvent(window, "online", wake);
+  }
+
+  /**
+   * Bytes of unchanged files re-read on each automatic full scan, oldest verification first. Small
+   * enough to never stall a sync, large enough to re-verify a typical vault within a day of use.
+   */
+  private reverifyBytesPerScan(): number {
+    return this.platform.isMobile ? 2 * 1024 * 1024 : 16 * 1024 * 1024;
+  }
+
+  /** Persists remembered hashes at most every 15 s; losing the newest ones only costs a re-read. */
+  private scheduleHashCacheSave(): void {
+    if (this.shuttingDown || this.hashCacheSaveTimer !== null) return;
+    this.hashCacheSaveTimer = window.setTimeout(() => {
+      this.hashCacheSaveTimer = null;
+      void this.saveHashCache();
+    }, 15_000);
+  }
+
+  private async saveHashCache(): Promise<void> {
+    const scanner = this.localScanner;
+    const store = this.hashCacheStore;
+    if (!scanner || !store) return;
+    this.hashCacheSaving = this.hashCacheSaving.then(async () => {
+      const revision = scanner.hashCacheRevision();
+      if (revision === this.hashCacheSavedRevision) return;
+      await store.save(scanner.exportHashCache());
+      this.hashCacheSavedRevision = revision;
+    }).catch((error: unknown) => this.logger.debug("local.hash-cache-save-failed", { error: errorMessage(error) }));
+    await this.hashCacheSaving;
   }
 
   private refreshStatusBar(): void {

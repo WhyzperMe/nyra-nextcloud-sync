@@ -74,6 +74,8 @@ export class RemoteTransactionalMutator {
   private readonly collectionConditionalCache = new Map<string, boolean>();
   /** Parallel transfers into one new folder must not race each other's MKCOL (Nextcloud answers 423, not 405). */
   private readonly directoryCreation = new AsyncMutex();
+  /** Collection URLs proven to exist during this mutator's run; a later write into a vanished one fails loudly. */
+  private readonly knownCollections = new Set<string>();
 
   constructor(
     private readonly http: HttpTransport,
@@ -265,9 +267,27 @@ export class RemoteTransactionalMutator {
   async ensureDirectoryPath(rootUrl: string, directoryPath: string): Promise<void> {
     const segments = directoryPath.split("/").filter(Boolean);
     if (segments.length === 0) return;
+    const prefixes: string[] = [];
+    let prefix = ensureTrailingSlash(rootUrl);
+    for (const segment of segments) {
+      prefix = `${ensureTrailingSlash(prefix)}${encodeURIComponent(segment)}/`;
+      prefixes.push(prefix);
+    }
+    const deepest = prefixes[prefixes.length - 1]!;
+    if (this.knownCollections.has(deepest)) return;
+    // Usually the folder already exists: one request for the deepest level proves every ancestor too.
+    const direct = await this.requestWithRetry({
+      url: deepest, method: "PROPFIND", contentType: "application/xml; charset=utf-8",
+      headers: this.headers({ Depth: "0", Accept: "application/xml, text/xml;q=0.9" }), body: PROPFIND_BODY
+    });
+    if (direct.status === 207 && parseDavMultistatus(direct.text)[0]?.isCollection) {
+      for (const known of prefixes) this.knownCollections.add(known);
+      return;
+    }
     let current = ensureTrailingSlash(rootUrl);
     for (const segment of segments) {
       current = `${ensureTrailingSlash(current)}${encodeURIComponent(segment)}/`;
+      if (this.knownCollections.has(current)) continue;
       const probe = await this.requestWithRetry({
         url: current, method: "PROPFIND", contentType: "application/xml; charset=utf-8",
         headers: this.headers({ Depth: "0", Accept: "application/xml, text/xml;q=0.9" }), body: PROPFIND_BODY
@@ -275,6 +295,7 @@ export class RemoteTransactionalMutator {
       if (probe.status === 207) {
         const row = parseDavMultistatus(probe.text)[0];
         if (!row?.isCollection) throw new Error(`Remote path '${directoryPath}' contains a non-directory component '${segment}'.`);
+        this.knownCollections.add(current);
         continue;
       }
       if (probe.status !== 404) this.assertSuccess(probe, [207, 404], `probe directory '${segment}'`);
@@ -310,6 +331,7 @@ export class RemoteTransactionalMutator {
         const row = parseDavMultistatus(verify.text)[0];
         if (!row?.isCollection) throw new Error(`Remote directory '${directoryPath}' could not be verified.`);
       });
+      this.knownCollections.add(current);
     }
   }
 
@@ -327,6 +349,7 @@ export class RemoteTransactionalMutator {
    */
   async removeEmptyDirectory(url: string, path: string): Promise<boolean> {
     const collectionUrl = ensureTrailingSlash(url);
+    this.knownCollections.clear(); // a removed folder must be probed (and recreated) again before use
     const first = await this.listCollectionForRemoval(collectionUrl, path);
     if (first === "missing") return true;
     if (first === "occupied") return false;
@@ -488,12 +511,14 @@ export class RemoteTransactionalMutator {
     this.assertIdentity(before, expectedFileId, expectedEtag, sourcePath);
     const headers: Record<string, string> = { Destination: targetUrl, Overwrite: "F" };
     if (expectedEtag) headers["If-Match"] = expectedEtag;
+    let unfencedRetry = false;
     try {
       const response = await this.requestWithRetry({ url: sourceUrl, method: "MOVE", headers: this.headers(headers) }, false);
       if (response.status === 412 && await this.sourceStillMatches(sourceUrl, sourcePath, targetUrl, targetPath, expectedFileId, expectedEtag)) {
         // Some servers answer 412 although the source still carries the expected ETag. A rename with
         // Overwrite: F cannot overwrite anything, so repeat it once without If-Match.
         this.logger.warn("apply.remote-move-if-match-rejected-although-current", { sourcePath });
+        unfencedRetry = true;
         const retry = await this.requestWithRetry({ url: sourceUrl, method: "MOVE", headers: this.headers({ Destination: targetUrl, Overwrite: "F" }) }, false);
         this.assertSuccess(retry, [201, 204], `move '${sourcePath}' -> '${targetPath}'`);
       } else {
@@ -510,6 +535,12 @@ export class RemoteTransactionalMutator {
     }
     const after = await this.stat(targetUrl, targetPath);
     if (expectedFileId && after.fileId !== expectedFileId) throw new Error(`Remote file identity changed while moving '${sourcePath}'.`);
+    if (unfencedRetry) {
+      // The retry carried no If-Match, so an edit that landed between the check and the retry would
+      // have moved too. Record the content actually at the target instead of assuming the old one.
+      const verified = await this.verifyRemoteContent(targetUrl, targetPath, expectedFileId, null);
+      return { ...verified.remote, contentHash: verified.contentHash };
+    }
     return { ...after, contentHash: before.contentHash };
   }
 

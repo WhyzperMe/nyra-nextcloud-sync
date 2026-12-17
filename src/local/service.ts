@@ -15,9 +15,12 @@ import type {
   LocalRenameHint
 } from "./types";
 
+const EVENT_FULL_SCAN_OPTIONS: LocalFullScanOptions = Object.freeze({ trustMetadata: true });
+
 export class LocalInventoryService {
   private readonly mutex = new AsyncMutex();
-  private trustMetadataNext = false;
+  /** Options of the full scan requested through scanFull; event-driven full scans reuse unchanged hashes. */
+  private fullScanOptionsNext: LocalFullScanOptions = EVENT_FULL_SCAN_OPTIONS;
   private readonly reconciler: LocalInventoryReconciler;
   private readonly abortController = new AbortController();
   private closed = false;
@@ -51,9 +54,9 @@ export class LocalInventoryService {
   async scanFull(reason = "manual", options: LocalFullScanOptions = {}): Promise<LocalReconcileOutcome> {
     return await this.mutex.runExclusive(async () => {
       this.assertOpen();
-      this.trustMetadataNext = options.trustMetadata === true;
+      this.fullScanOptionsNext = options;
       try { return await this.runFullScan(reason, []); }
-      finally { this.trustMetadataNext = false; }
+      finally { this.fullScanOptionsNext = EVENT_FULL_SCAN_OPTIONS; }
     });
   }
 
@@ -142,7 +145,12 @@ export class LocalInventoryService {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       const fence = this.ledger.currentSequence();
       const previous = this.currentLocalEntries();
-      const scan = await this.scanner.scanFull(previous, this.abortController.signal, { trustMetadata: this.trustMetadataNext && attempt === 0 });
+      // A retry after a concurrent edit may trust unchanged files again (their size and mtime still
+      // match exactly); only the re-verification slice is limited to the first attempt.
+      const scan = await this.scanner.scanFull(previous, this.abortController.signal, {
+        trustMetadata: this.fullScanOptionsNext.trustMetadata === true,
+        reverifyBytes: attempt === 0 ? this.fullScanOptionsNext.reverifyBytes ?? 0 : 0
+      });
       const changes = this.ledger.changesSince(fence);
       lastScan = scan;
       lastChanges = changes;

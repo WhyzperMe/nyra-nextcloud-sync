@@ -96,7 +96,7 @@ describe("Durable state", () => {
     expect(await backend.exists("objects/.staging/keep.marker")).toBe(true);
   });
 
-  it("bounds verified snapshot growth and recovers through retained checkpoints and the full WAL", async () => {
+  it("bounds verified snapshot and WAL growth and recovers through the older retained checkpoint", async () => {
     const backend = new MemoryStateBackend();
     const store = await DurableStateStore.open(backend, logger);
     for (let index = 0; index < 64; index += 1) {
@@ -113,7 +113,10 @@ describe("Durable state", () => {
 
     const snapshots = backend.listAllFiles().filter((path) => path.startsWith("snapshots/") && path.endsWith(".snapshot.json"));
     expect(snapshots).toHaveLength(2);
-    expect(backend.listAllFiles().filter((path) => path.startsWith("wal/") && path.endsWith(".wal.json"))).toHaveLength(129);
+    // 129 records were written; those older than the older retained checkpoint are compacted away.
+    const walFiles = backend.listAllFiles().filter((path) => path.startsWith("wal/") && path.endsWith(".wal.json")).sort();
+    expect(walFiles).toHaveLength(65);
+    expect(walFiles[0]).not.toMatch(/\/0+1-/);
 
     const newest = snapshots.at(-1)!;
     backend.tamperText(newest, "{corrupt");

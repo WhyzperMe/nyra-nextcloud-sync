@@ -40,6 +40,13 @@ export class BaselineObjectReadLimitError extends Error {
 
 /** Immutable SHA-256 addressed baseline storage. */
 export class ObjectStore {
+  /**
+   * Objects whose full content was read back and hashed during this session (`hash:size`). Objects
+   * are immutable and content-addressed, so a repeated check in the same session only re-confirms
+   * existence and size. Every read through `get` still verifies the content it returns.
+   */
+  private readonly verifiedInSession = new Set<string>();
+
   constructor(private readonly backend: StateBackend, private readonly maxWholeReadBytes = Number.MAX_SAFE_INTEGER) {
     if (!Number.isSafeInteger(maxWholeReadBytes) || maxWholeReadBytes <= 0) {
       throw new Error("BASE object whole-read limit must be a positive safe integer.");
@@ -79,7 +86,11 @@ export class ObjectStore {
     this.assertWithinWholeReadBudget(expectedSize);
     const finalPath = objectPath(expectedHash);
     if (await this.hasVerified(expectedHash, expectedSize)) return { hash: expectedHash, size: expectedSize };
-    if (await this.backend.exists(finalPath)) throw new Error(`Immutable object ${expectedHash} exists but failed verification.`);
+    if (await this.backend.exists(finalPath)) {
+      // A damaged copy under the content-addressed name would otherwise block this content forever.
+      // Keep it aside for diagnosis and publish a freshly verified copy below.
+      await this.backend.rename(finalPath, `${STAGING_DIR}/${expectedHash}.damaged-${randomId("blob")}.tmp`);
+    }
 
     const staging = `${STAGING_DIR}/${randomId("blob")}.tmp`;
     const hasher = new IncrementalSha256();
@@ -120,6 +131,7 @@ export class ObjectStore {
       // The staged bytes were read back and verified before publication.
       const committedSize = await this.backend.statSize(finalPath);
       if (committedSize !== expectedSize) throw new Error(`Committed chunked object ${expectedHash} has size ${committedSize ?? "missing"}; expected ${expectedSize}.`);
+      this.verifiedInSession.add(`${expectedHash}:${expectedSize}`);
       return { hash: expectedHash, size: expectedSize };
     } finally {
       try { await this.backend.remove(staging); } catch { /* best effort */ }
@@ -148,7 +160,11 @@ export class ObjectStore {
     return new TextDecoder().decode(await this.get(hash));
   }
 
-  async hasVerified(hash: string, expectedSize?: number): Promise<boolean> {
+  /**
+   * True when the object exists, has the expected size and its content hashes to `hash`. A check
+   * already passed in this session is not re-read unless `fresh` is set (explicit integrity audits).
+   */
+  async hasVerified(hash: string, expectedSize?: number, options: { fresh?: boolean } = {}): Promise<boolean> {
     assertHash(hash);
     if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize < 0)) {
       throw new Error("Expected object size must be a non-negative safe integer.");
@@ -159,9 +175,32 @@ export class ObjectStore {
     if (actualSize === null) return false;
     this.assertWithinWholeReadBudget(actualSize);
     if (expectedSize !== undefined && actualSize !== expectedSize) return false;
+    const key = `${hash}:${actualSize}`;
+    if (options.fresh !== true && this.verifiedInSession.has(key)) return true;
     const data = await this.backend.readBinary(path);
     if (data.byteLength !== actualSize) return false;
-    return (await sha256Hex(data)) === hash;
+    const intact = (await sha256Hex(data)) === hash;
+    if (intact) this.verifiedInSession.add(key);
+    else this.verifiedInSession.delete(key);
+    return intact;
+  }
+
+  /**
+   * Cheap startup check: the object exists with exactly the expected size. Content is not read;
+   * it is verified on every `get`, when a transaction introduces the object, and by explicit
+   * integrity audits. Opening the state store therefore no longer re-reads every BASE object of
+   * every retained generation, which made app launch on phones take minutes for large vaults.
+   */
+  async hasIntact(hash: string, expectedSize?: number): Promise<boolean> {
+    assertHash(hash);
+    if (expectedSize !== undefined && (!Number.isSafeInteger(expectedSize) || expectedSize < 0)) {
+      throw new Error("Expected object size must be a non-negative safe integer.");
+    }
+    const path = objectPath(hash);
+    if (!(await this.backend.exists(path))) return false;
+    const actualSize = await this.backend.statSize(path);
+    if (actualSize === null) return false;
+    return expectedSize === undefined || actualSize === expectedSize;
   }
 
   /** Read-only filename/size inventory. Names are never treated as content verification. */

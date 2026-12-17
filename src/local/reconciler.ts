@@ -21,15 +21,18 @@ export class LocalInventoryReconciler {
   constructor(private readonly state: DurableStateStore, private readonly policy?: LocalPathPolicy) {}
 
   async applyFullScan(scan: LocalFullScanResult, options: LocalReconcileOptions): Promise<LocalReconcileStats> {
-    const stats = emptyStats();
-    const before = this.state.getState();
-    const localByPath = indexRecords(before, before.pathIndex);
-    const remoteByPath = indexRecords(before, before.remotePathIndex);
+    let stats = emptyStats();
     const observed = new Map(scan.entries.map((entry) => [entry.path, entry]));
-    const renames = acceptedExactRenames(options.exactRenames, localByPath, observed);
     const mayCreate = options.allowNewRecords && scan.complete;
 
     await this.state.transact("local-full-inventory", (tx, base) => {
+      // Index the state the transaction actually commits on: a commit that landed while this one
+      // waited for the store lock (an execution or remote scan) must not be overwritten with older facts.
+      stats = emptyStats();
+      const before = base;
+      const localByPath = indexRecords(before, before.pathIndex);
+      const remoteByPath = indexRecords(before, before.remotePathIndex);
+      const renames = acceptedExactRenames(options.exactRenames, localByPath, observed);
       const handledOld = new Set<string>();
       const handledNew = new Set<string>();
       applyRenames(tx, renames, localByPath, observed, base, handledOld, handledNew, stats);
@@ -67,19 +70,20 @@ export class LocalInventoryReconciler {
   }
 
   async applyTargetedScan(scan: LocalTargetedScanResult, options: LocalReconcileOptions): Promise<LocalReconcileStats> {
-    const stats = emptyStats();
-    const before = this.state.getState();
-    const localByPath = indexRecords(before, before.pathIndex);
-    const remoteByPath = indexRecords(before, before.remotePathIndex);
+    let stats = emptyStats();
     const observed = new Map<string, LocalInventoryEntry | null>();
     for (const path of scan.requestedPaths) {
       if (Object.hasOwn(scan.observations, path)) observed.set(path, scan.observations[path] ?? null);
     }
     const present = new Map([...observed].filter((pair): pair is [string, LocalInventoryEntry] => pair[1] !== null));
-    const renames = acceptedExactRenames(options.exactRenames, localByPath, present);
     const mayCreate = options.allowNewRecords && scan.complete;
 
     await this.state.transact("local-targeted-inventory", (tx, base) => {
+      // See applyFullScan: index the committed state, not a snapshot taken before the store lock.
+      stats = emptyStats();
+      const localByPath = indexRecords(base, base.pathIndex);
+      const remoteByPath = indexRecords(base, base.remotePathIndex);
+      const renames = acceptedExactRenames(options.exactRenames, localByPath, present);
       const handledOld = new Set<string>();
       const handledNew = new Set<string>();
       applyRenames(tx, renames, localByPath, present, base, handledOld, handledNew, stats);

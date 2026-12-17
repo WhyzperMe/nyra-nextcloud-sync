@@ -154,6 +154,9 @@ class TransactionBuilder implements DurableTransaction {
   }
 }
 
+/** Upper bound of journal records deleted per checkpoint, so a large backlog is trimmed gradually. */
+const WAL_COMPACTION_BATCH = 500;
+
 export class DurableStateStore {
   private readonly mutex = new AsyncMutex();
   private readonly journal: WalJournal;
@@ -518,14 +521,14 @@ export class DurableStateStore {
           }
         }
         for (const [hash, size] of baselineSizes) {
-          if (!(await this.objects.hasVerified(hash, size))) {
+          if (!(await this.objects.hasVerified(hash, size, { fresh: true }))) {
             errors.push(`Missing, corrupt, or size-mismatched immutable object ${hash}.`);
           } else {
             verifiedBaselineObjects += 1;
           }
         }
         for (const hash of hashOnly) {
-          if (!(await this.objects.hasVerified(hash))) errors.push(`Missing or corrupt immutable object ${hash}.`);
+          if (!(await this.objects.hasVerified(hash, undefined, { fresh: true }))) errors.push(`Missing or corrupt immutable object ${hash}.`);
           else verifiedBaselineObjects += 1;
         }
       } catch (error) {
@@ -689,10 +692,15 @@ export class DurableStateStore {
     try {
       const generation = await this.generations.publish(checkpoint);
       const removed = await this.generations.pruneOlderVerified(generation.fileName);
-      if (removed.generations > 0 || removed.snapshots > 0) {
+      // Journal records older than both retained checkpoints are never replayed again. Without this
+      // the journal grew by two files per commit forever, and every app launch listed all of them.
+      const walRecords = removed.oldestRetainedWalSequence === null ? 0
+        : await this.journal.removeOlderThan(removed.oldestRetainedWalSequence, WAL_COMPACTION_BATCH);
+      if (removed.generations > 0 || removed.snapshots > 0 || walRecords > 0) {
         this.logger.info("state.old-recovery-artifacts-pruned", {
           generations: removed.generations,
           snapshots: removed.snapshots,
+          walRecords,
           retainedVerifiedGenerations: 2
         });
       }

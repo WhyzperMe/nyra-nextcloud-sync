@@ -334,8 +334,10 @@ function classifyExternalFailure(error: unknown): { state: "offline" | "maintena
       return { state: "auth-required", message: "Nextcloud authentication needs attention. Auto-sync is paused." };
     }
   }
+  // Only a status the transport reported ("HTTP 503") counts; a bare number can be part of a file name
+  // ("Chapter 500.md") and must not mark the whole server as degraded.
   const message = errorMessage(error);
-  if (/\b(?:HTTP\s*)?(?:423|425|429|500|502|503|504)\b/i.test(message)) {
+  if (/\bHTTP\s*(?:423|425|429|500|502|503|504)\b/i.test(message)) {
     return { state: "degraded", message: "Nextcloud is temporarily busy or unavailable. Auto-sync will retry later." };
   }
   return null;

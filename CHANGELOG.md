@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.28.0
+
+**Opening Obsidian on a phone or iPad no longer shows "Syncing…" for minutes before you can sync.**
+
+- **Why it took so long.** Every app launch re-read the whole vault twice over: opening the sync history read and SHA-256-hashed every stored common-ancestor (BASE) copy of every retained recovery generation, and the first sync then re-read and hashed every note again because remembered hashes only lived in memory. On a phone (one file at a time) that is minutes for a large vault, and the Sync button stayed disabled the whole time.
+- **Remembered hashes survive restarts.** A file whose size and modification time are unchanged keeps its hash (git's index rule, including the two-second racy-timestamp guard). The first sync after a launch only reads files that changed. Each sync also re-checks a small slice of unchanged files (2 MiB on mobile, 16 MiB on desktop), so every file is still verified over time. "Scan local" in Diagnostics still reads everything.
+- **Fast state opening.** Opening the sync history only checks that each stored copy exists with the right size; content is still verified whenever a copy is read and by "Verify state".
+- **No re-reading after a sync or a conflict.** The checks after a sync and around each automatic conflict choice used to hash the whole vault again (twice per conflict); they now reuse unchanged hashes too.
+- **Journal no longer grows forever.** The sync journal gained two files per change and was listed in full at every launch. Records older than both retained checkpoints are now removed.
+- **Fewer server round trips.** The Nextcloud safety probes (conditional writes, change detection) are remembered for 24 hours / 7 days per server and folder instead of being repeated at every launch; a contradicting write clears them. Folder listings run as a refilling pool instead of in batches, file metadata is read in parallel on the device, and each folder is checked once per sync instead of once per uploaded file.
+- **Sync now waits instead of failing.** Tapping Sync while the startup sync runs (or while the app is still loading) now waits for it and then syncs, instead of reporting "deferred" or "another operation is active".
+
+**Fixes from the code audit**
+
+- A local inventory could overwrite facts that a sync committed a moment earlier (it indexed the state before taking the store lock).
+- A local move re-checks its target right before the rename, so a file created meanwhile is never replaced.
+- A remote move that had to be retried without If-Match now records the content actually moved.
+- A file name containing 500, 503 and similar no longer marks Nextcloud as "degraded" and pauses sync; only real HTTP statuses count.
+- Write requests (PUT, MOVE, DELETE, MKCOL) have a 15-minute bound instead of none, so a stalled connection cannot block sync until restart.
+- The restore index (recently deleted files) and activity log survive an app kill during saving, and an unreadable file is kept aside instead of being overwritten.
+- A damaged stored copy is replaced by a verified one instead of blocking that content forever; one unreadable recovery generation no longer stops cleanup; a foreign file in the journal folder no longer stops the state from opening.
+- A failed startup no longer leaves a second file watcher attached.
+- 15 new tests.
+
 ## 0.27.0
 
 - Hardened parallel transfers, deletions and recovery after a live audit.

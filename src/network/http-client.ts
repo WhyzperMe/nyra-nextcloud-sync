@@ -66,8 +66,11 @@ export class HttpClient implements HttpTransport {
 
     let response: RequestUrlResponse;
     try {
+      // Writes get a generous bound instead of none: a socket that stalls while the app is suspended
+      // must not hold the sync reservation forever. Every write is conditional and its callers already
+      // reconcile an ambiguous outcome, so abandoning one is safe.
       const configuredTimeout = request.timeoutMs === undefined
-        ? (isAmbiguousMutationMethod(method) ? null : this.timeoutMs)
+        ? (isAmbiguousMutationMethod(method) ? MUTATION_TIMEOUT_MS : this.timeoutMs)
         : request.timeoutMs;
       response = configuredTimeout === null
         ? await requestUrl(params)
@@ -110,6 +113,9 @@ export class HttpClient implements HttpTransport {
     };
   }
 }
+
+/** Upper bound for a single write request (PUT, MOVE, DELETE, MKCOL, COPY, PATCH) without an explicit timeout. */
+const MUTATION_TIMEOUT_MS = 15 * 60_000;
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
   let timer: ReturnType<typeof globalThis.setTimeout> | undefined;

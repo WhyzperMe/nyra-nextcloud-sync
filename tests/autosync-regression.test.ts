@@ -124,11 +124,20 @@ describe("Auto-sync regression quiet-period auto-sync", () => {
     );
     const operationGuard = new SyncOperationGuard();
     let runs = 0;
+    let active = 0;
+    let maxActive = 0;
     const scheduler = new AutoSyncScheduler({
       getPolicy: () => ({ enabled: true, quietPeriodMs: 30_000, remotePollMs: 300_000, startupDelayMs: 15_000, allowDeletes: false }),
       canRun: () => true,
       isExecutionActive: () => false,
-      runCycle: async () => { runs += 1; return { changed: true, executed: true, completedSteps: 1, blockedSteps: 0, reviewItems: 0, bytesProcessed: 1 }; },
+      runCycle: async () => {
+        runs += 1;
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await Promise.resolve();
+        active -= 1;
+        return { changed: true, executed: true, completedSteps: 1, blockedSteps: 0, reviewItems: 0, bytesProcessed: 1 };
+      },
       health,
       logger,
       operationGuard
@@ -138,11 +147,18 @@ describe("Auto-sync regression quiet-period auto-sync", () => {
     await healthStarted;
     expect(operationGuard.currentOwner()).toBe("autosync");
     expect(operationGuard.tryAcquire("manual")).toBeNull();
-    expect(await scheduler.runNow()).toBeNull();
+    // A second manual request waits for the reserved cycle and then runs its own; it never overlaps.
+    let secondSettled = false;
+    const second = scheduler.runNow().finally(() => { secondSettled = true; });
+    await Promise.resolve();
+    expect(secondSettled).toBe(false);
+    expect(runs).toBe(0);
     releaseHealth();
     const result = await first;
     expect(result?.executed).toBe(true);
-    expect(runs).toBe(1);
+    expect((await second)?.executed).toBe(true);
+    expect(runs).toBe(2);
+    expect(maxActive).toBe(1);
     expect(operationGuard.isBusy()).toBe(false);
     scheduler.close();
   });

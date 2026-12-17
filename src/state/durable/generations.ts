@@ -130,14 +130,20 @@ export class RecoveryGenerationRepository {
   }
 
   /**
-   * Keep two distinct verified logical positions. Pruning is maintenance only
-   * and refuses to run if any generation failed verification.
+   * Keep two distinct verified logical positions. Pruning is maintenance only;
+   * generations that failed verification are never deleted by it.
    */
-  async pruneOlderVerified(expectedNewestFileName: string): Promise<{ generations: number; snapshots: number }> {
+  /**
+   * `oldestRetainedWalSequence` is set when exactly two distinct verified positions were retained:
+   * WAL records before it are no longer needed by any retained recovery path.
+   */
+  async pruneOlderVerified(expectedNewestFileName: string): Promise<{ generations: number; snapshots: number; oldestRetainedWalSequence: string | null }> {
     const scan = await this.scan();
-    if (scan.invalidFiles.length > 0 || scan.verified.length < 2) return { generations: 0, snapshots: 0 };
+    // Invalid generations stay untouched for review, but they must not stop pruning of verified ones:
+    // otherwise one unreadable file made every later checkpoint pile up forever.
+    if (scan.verified.length < 2) return { generations: 0, snapshots: 0, oldestRetainedWalSequence: null };
     const newest = scan.verified.at(-1);
-    if (!newest || newest.fileName !== expectedNewestFileName) return { generations: 0, snapshots: 0 };
+    if (!newest || newest.fileName !== expectedNewestFileName) return { generations: 0, snapshots: 0, oldestRetainedWalSequence: null };
 
     const retained: VerifiedRecoveryGeneration[] = [];
     const positions = new Set<string>();
@@ -148,7 +154,7 @@ export class RecoveryGenerationRepository {
       retained.push(candidate);
       if (retained.length === 2) break;
     }
-    if (retained.length < 2) return { generations: 0, snapshots: 0 };
+    if (retained.length < 2) return { generations: 0, snapshots: 0, oldestRetainedWalSequence: null };
 
     const retainedGenerations = new Set(retained.map((generation) => generation.fileName));
     const retainedSnapshots = new Set(retained.map((generation) => generation.manifest.snapshotFileName));
@@ -159,7 +165,8 @@ export class RecoveryGenerationRepository {
       removedGenerations += 1;
     }
     const removedSnapshots = await this.snapshots.pruneExceptVerifiedSnapshotFiles(retainedSnapshots);
-    return { generations: removedGenerations, snapshots: removedSnapshots };
+    const oldest = retained.map((generation) => BigInt(generation.manifest.walSequence)).reduce((left, right) => (right < left ? right : left));
+    return { generations: removedGenerations, snapshots: removedSnapshots, oldestRetainedWalSequence: oldest.toString() };
   }
 
   private async readVerified(fileName: string): Promise<VerifiedRecoveryGeneration> {
@@ -210,7 +217,8 @@ export function collectRequiredObjectReferences(state: DurableState): RecoveryOb
 
 async function verifyRequiredObjects(objects: ObjectStore, state: DurableState): Promise<void> {
   for (const object of objectManifest(state)) {
-    if (!(await objects.hasVerified(object.hash, object.size ?? undefined))) {
+    // Existence and size only: content is verified when read, when introduced, and by integrity audits.
+    if (!(await objects.hasIntact(object.hash, object.size ?? undefined))) {
       throw new Error(`Recovery checkpoint requires missing or corrupt BASE object ${object.hash}.`);
     }
   }

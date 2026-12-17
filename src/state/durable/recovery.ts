@@ -227,7 +227,8 @@ async function recoverFromSnapshot(
 
 async function verifyStateObjects(state: DurableState, objects: ObjectStore): Promise<void> {
   for (const reference of collectRequiredObjectReferences(state)) {
-    if (!(await objects.hasVerified(reference.hash, reference.size ?? undefined))) {
+    // Existence and size only: content is verified when read, when introduced, and by integrity audits.
+    if (!(await objects.hasIntact(reference.hash, reference.size ?? undefined))) {
       throw new Error(`Recovered state requires missing or corrupt BASE object ${reference.hash}.`);
     }
   }

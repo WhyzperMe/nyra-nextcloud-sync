@@ -1,7 +1,6 @@
 import { NyraError } from "../core/errors";
 import type { Logger } from "../diagnostics/logger";
 import type { LocalPathPolicy } from "../local/path-policy";
-import { mapConcurrent } from "../local/work-pool";
 import type { DavPropertyResponse } from "./dav-xml";
 import { DavDirectoryRequestError, type NextcloudDavClient } from "./dav-client";
 import { appendWebdavPath, normalizeRemoteRootPath, NYRA_REMOTE_RUNTIME_ROOT, relativePathFromDavHref } from "./path";
@@ -64,138 +63,157 @@ export class RemoteInventoryScanner {
     let completedRequests = 0;
     let fileResponses = 0;
 
-    while (frontier.length > 0 && complete) {
-      const batch = frontier.splice(0, Math.max(this.concurrency * 8, 32));
-      for (const directory of batch) queuedDirectories.delete(directory);
-      const results = await mapConcurrent(batch, this.concurrency, async (relativeDirectory) => {
-        const url = appendWebdavPath(scanRootUrl, relativeDirectory);
-        const requestStarted = monotonicNow();
-        activeRequests += 1;
-        metrics.peakConcurrency = Math.max(metrics.peakConcurrency, activeRequests);
-        try {
-          const measured = this.client.listDirectoryMeasured
-            ? await this.client.listDirectoryMeasured(url)
-            : null;
-          const responses = measured?.responses ?? await this.client.listDirectory(url);
-          completedRequests += 1;
-          fileResponses += responses.reduce((count, response) => count + Number(!response.isCollection), 0);
-          this.scanProgress = { directoriesCompleted: completedRequests, filesFound: fileResponses };
-          return {
-            relativeDirectory,
-            responses,
-            measured: measured?.metrics ?? null,
-            elapsedMs: elapsedSince(requestStarted),
-            error: null as Error | null
-          };
-        } catch (error) {
-          completedRequests += 1;
-          this.scanProgress = { directoriesCompleted: completedRequests, filesFound: fileResponses };
-          const measured = error instanceof DavDirectoryRequestError ? error.metrics : null;
-          return {
-            relativeDirectory,
-            responses: [] as DavPropertyResponse[],
-            measured,
-            elapsedMs: elapsedSince(requestStarted),
-            error: asError(error)
-          };
-        } finally {
-          activeRequests -= 1;
-        }
-      });
-
-      for (const result of results) {
-        visitedDirectories.add(result.relativeDirectory);
-        addMetrics(metrics, result.measured, result.elapsedMs, result.responses.length);
-        if (result.error) {
-          const rootMissing = result.relativeDirectory === "" && result.error instanceof NyraError && result.error.code === "webdav-not-found";
-          issues.push({ path: result.relativeDirectory, code: rootMissing ? "root-missing" : "request-failed", message: result.error.message });
+    // A pool of workers that refill from the frontier as each listing completes: a slow folder no
+    // longer holds back the listings of its siblings' subfolders.
+    const fetchDirectory = async (relativeDirectory: string) => {
+      const url = appendWebdavPath(scanRootUrl, relativeDirectory);
+      const requestStarted = monotonicNow();
+      activeRequests += 1;
+      metrics.peakConcurrency = Math.max(metrics.peakConcurrency, activeRequests);
+      try {
+        const measured = this.client.listDirectoryMeasured
+          ? await this.client.listDirectoryMeasured(url)
+          : null;
+        const responses = measured?.responses ?? await this.client.listDirectory(url);
+        completedRequests += 1;
+        fileResponses += responses.reduce((count, response) => count + Number(!response.isCollection), 0);
+        this.scanProgress = { directoriesCompleted: completedRequests, filesFound: fileResponses };
+        return {
+          relativeDirectory,
+          responses,
+          measured: measured?.metrics ?? null,
+          elapsedMs: elapsedSince(requestStarted),
+          error: null as Error | null
+        };
+      } catch (error) {
+        completedRequests += 1;
+        this.scanProgress = { directoriesCompleted: completedRequests, filesFound: fileResponses };
+        const measured = error instanceof DavDirectoryRequestError ? error.metrics : null;
+        return {
+          relativeDirectory,
+          responses: [] as DavPropertyResponse[],
+          measured,
+          elapsedMs: elapsedSince(requestStarted),
+          error: asError(error)
+        };
+      } finally {
+        activeRequests -= 1;
+      }
+    };
+    type DirectoryResult = Awaited<ReturnType<typeof fetchDirectory>>;
+    const processResult = (result: DirectoryResult): void => {
+      visitedDirectories.add(result.relativeDirectory);
+      addMetrics(metrics, result.measured, result.elapsedMs, result.responses.length);
+      if (result.error) {
+        const rootMissing = result.relativeDirectory === "" && result.error instanceof NyraError && result.error.code === "webdav-not-found";
+        issues.push({ path: result.relativeDirectory, code: rootMissing ? "root-missing" : "request-failed", message: result.error.message });
+        complete = false;
+        return;
+      }
+      for (const response of result.responses) {
+        let path: string | null;
+        try { path = relativePathFromDavHref(scanRootUrl, response.href); }
+        catch (error) {
+          issues.push({ path: result.relativeDirectory, code: "invalid-path", message: asError(error).message });
           complete = false;
           continue;
         }
-        for (const response of result.responses) {
-          let path: string | null;
-          try { path = relativePathFromDavHref(scanRootUrl, response.href); }
-          catch (error) {
-            issues.push({ path: result.relativeDirectory, code: "invalid-path", message: asError(error).message });
-            complete = false;
-            continue;
-          }
-          if (path === null) {
-            // The scan root's own ETag lets later polls detect "nothing changed" with one request.
-            if (result.relativeDirectory === "" && response.isCollection) rootEtag = normalizeEtag(response.etag);
-            continue; // directory itself
-          }
-          // The same scope policy applies to both replicas. In particular,
-          // content-only mobile devices never download .obsidian config files, and
-          // device-local workspace/plugin runtime paths cannot become remote writes.
-          if (this.pathPolicy && !(response.isCollection ? this.pathPolicy.isFolderInScope(path) : this.pathPolicy.isInScope(path))) continue;
-          // Staging/probes can exist at the user root, selected root or a nested
-          // mount. Internal evidence must never enter a replica inventory.
-          if (path.split("/").includes(NYRA_REMOTE_RUNTIME_ROOT)) continue;
-          if (response.isCollection) {
-            if (!visitedDirectories.has(path) && !queuedDirectories.has(path)) {
-              if (visitedDirectories.size + queuedDirectories.size >= this.maxDirectories) {
-                issues.push({ path, code: "directory-limit", message: `Remote inventory exceeded the safety limit of ${this.maxDirectories} directories.` });
-                complete = false;
-                continue;
-              }
-              frontier.push(path);
-              queuedDirectories.add(path);
+        if (path === null) {
+          // The scan root's own ETag lets later polls detect "nothing changed" with one request.
+          if (result.relativeDirectory === "" && response.isCollection) rootEtag = normalizeEtag(response.etag);
+          continue; // directory itself
+        }
+        // The same scope policy applies to both replicas. In particular,
+        // content-only mobile devices never download .obsidian config files, and
+        // device-local workspace/plugin runtime paths cannot become remote writes.
+        if (this.pathPolicy && !(response.isCollection ? this.pathPolicy.isFolderInScope(path) : this.pathPolicy.isInScope(path))) continue;
+        // Staging/probes can exist at the user root, selected root or a nested
+        // mount. Internal evidence must never enter a replica inventory.
+        if (path.split("/").includes(NYRA_REMOTE_RUNTIME_ROOT)) continue;
+        if (response.isCollection) {
+          if (!visitedDirectories.has(path) && !queuedDirectories.has(path)) {
+            if (visitedDirectories.size + queuedDirectories.size >= this.maxDirectories) {
+              issues.push({ path, code: "directory-limit", message: `Remote inventory exceeded the safety limit of ${this.maxDirectories} directories.` });
+              complete = false;
+              continue;
             }
-            continue;
+            frontier.push(path);
+            queuedDirectories.add(path);
           }
-          if (!isSafeFileId(response.fileId)) {
-            issues.push({ path, code: "invalid-response", message: "Remote file is missing the required Nextcloud file ID." });
-            complete = false;
-            continue;
-          }
-          const existingPath = fileIds.get(response.fileId);
-          if (existingPath && existingPath !== path) {
-            issues.push({ path, code: "duplicate-file-id", message: `File ID ${response.fileId} also appeared at '${existingPath}'.` });
-            complete = false;
-            continue;
-          }
-          if (files.has(path)) {
-            issues.push({ path, code: "duplicate-path", message: "Remote path appeared more than once in the inventory." });
-            complete = false;
-            continue;
-          }
-          const size = response.size;
-          if (size === null) {
-            issues.push({ path, code: "invalid-response", message: "Remote file is missing a valid size." });
-            complete = false;
-            continue;
-          }
-          if (size > this.maxFileBytes) {
-            oversized.push(path);
-            continue;
-          }
-          const etag = normalizeEtag(response.etag);
-          if (response.etag !== null && etag === null) {
-            issues.push({ path, code: "invalid-response", message: "Remote file returned a malformed or weak ETag; write preconditions cannot be trusted." });
-            complete = false;
-            continue;
-          }
-          const entry: RemoteInventoryEntry = {
-            path,
-            fileId: response.fileId,
-            etag,
-            size,
-            mtimeMs: parseHttpDate(response.lastModified),
-            contentType: response.contentType,
-            checksums: [...response.checksums],
-            sha256Hint: selectSha256(response.checksums)
-          };
-          files.set(path, entry);
-          fileIds.set(response.fileId, path);
-          if (files.size > this.maxEntries) {
-            issues.push({ path, code: "entry-limit", message: `Remote inventory exceeded the safety limit of ${this.maxEntries} files.` });
-            complete = false;
-            break;
-          }
+          continue;
+        }
+        if (!isSafeFileId(response.fileId)) {
+          issues.push({ path, code: "invalid-response", message: "Remote file is missing the required Nextcloud file ID." });
+          complete = false;
+          continue;
+        }
+        const existingPath = fileIds.get(response.fileId);
+        if (existingPath && existingPath !== path) {
+          issues.push({ path, code: "duplicate-file-id", message: `File ID ${response.fileId} also appeared at '${existingPath}'.` });
+          complete = false;
+          continue;
+        }
+        if (files.has(path)) {
+          issues.push({ path, code: "duplicate-path", message: "Remote path appeared more than once in the inventory." });
+          complete = false;
+          continue;
+        }
+        const size = response.size;
+        if (size === null) {
+          issues.push({ path, code: "invalid-response", message: "Remote file is missing a valid size." });
+          complete = false;
+          continue;
+        }
+        if (size > this.maxFileBytes) {
+          oversized.push(path);
+          continue;
+        }
+        const etag = normalizeEtag(response.etag);
+        if (response.etag !== null && etag === null) {
+          issues.push({ path, code: "invalid-response", message: "Remote file returned a malformed or weak ETag; write preconditions cannot be trusted." });
+          complete = false;
+          continue;
+        }
+        const entry: RemoteInventoryEntry = {
+          path,
+          fileId: response.fileId,
+          etag,
+          size,
+          mtimeMs: parseHttpDate(response.lastModified),
+          contentType: response.contentType,
+          checksums: [...response.checksums],
+          sha256Hint: selectSha256(response.checksums)
+        };
+        files.set(path, entry);
+        fileIds.set(response.fileId, path);
+        if (files.size > this.maxEntries) {
+          issues.push({ path, code: "entry-limit", message: `Remote inventory exceeded the safety limit of ${this.maxEntries} files.` });
+          complete = false;
+          break;
         }
       }
-    }
+    };
+    await new Promise<void>((resolve, reject) => {
+      let inflight = 0;
+      let settled = false;
+      const pump = (): void => {
+        if (settled) return;
+        while (complete && inflight < this.concurrency && frontier.length > 0) {
+          const directory = frontier.shift()!;
+          queuedDirectories.delete(directory);
+          inflight += 1;
+          void fetchDirectory(directory).then((result) => {
+            inflight -= 1;
+            if (settled) return;
+            try { processResult(result); }
+            catch (error) { settled = true; reject(error); return; }
+            pump();
+          }, (error: unknown) => { settled = true; reject(error); });
+        }
+        if (inflight === 0 && (frontier.length === 0 || !complete)) { settled = true; resolve(); }
+      };
+      pump();
+    });
 
     const entries = [...files.values()].sort((a, b) => a.path.localeCompare(b.path));
     metrics.elapsedMs = elapsedSince(startedClock);

@@ -48,6 +48,13 @@ export interface LocalFullScanOptions {
    * flag every file is read and hashed again.
    */
   trustMetadata?: boolean;
+  /**
+   * With `trustMetadata`: read and hash again up to this many bytes of otherwise trusted files,
+   * least recently verified first. Repeated scans therefore re-verify the whole vault over time
+   * without ever stalling one sync on a complete re-read. At least one file is re-read when the
+   * budget is positive.
+   */
+  reverifyBytes?: number;
 }
 
 /** A file modified within this window before it was hashed could still change without its mtime changing. */
@@ -55,10 +62,16 @@ const RACY_WINDOW_MS = 2_000;
 
 interface CachedHash { size: number; mtimeMs: number; contentHash: string; hashedAt: number }
 
+/** One remembered hash, in the form the persistent cache stores. */
+export interface LocalHashCacheEntry extends CachedHash { path: string }
+
 export class LocalInventoryScanner {
   private readonly hashCache = new Map<string, CachedHash>();
   private readonly options: LocalScannerOptions;
   private readonly budget: ByteBudget;
+  private cacheRevision = 0;
+  /** Called after the remembered hashes changed, so the owner can persist them. */
+  onHashCacheChanged: (() => void) | null = null;
 
   constructor(
     private readonly source: LocalFileSource,
@@ -76,20 +89,53 @@ export class LocalInventoryScanner {
     this.options.maxFileBytes = bytes;
   }
 
+  /** Number of remembered hashes. */
+  hashCacheSize(): number { return this.hashCache.size; }
+
+  /** Monotonic counter that changes whenever a remembered hash is added, replaced or dropped. */
+  hashCacheRevision(): number { return this.cacheRevision; }
+
+  /** A copy of every remembered hash, for persistence between app launches. */
+  exportHashCache(): LocalHashCacheEntry[] {
+    return [...this.hashCache].map(([path, cached]) => ({ path, ...cached }));
+  }
+
+  /**
+   * Seeds remembered hashes from a previous launch. Entries already known in memory win, and an
+   * entry is only ever used while the file's size and mtime still match it exactly.
+   */
+  importHashCache(entries: readonly LocalHashCacheEntry[]): number {
+    let imported = 0;
+    for (const entry of entries) {
+      if (this.hashCache.has(entry.path)) continue;
+      this.hashCache.set(entry.path, { size: entry.size, mtimeMs: entry.mtimeMs, contentHash: entry.contentHash, hashedAt: entry.hashedAt });
+      imported += 1;
+    }
+    if (imported > 0) this.cacheRevision += 1;
+    return imported;
+  }
+
   async scanFull(
     previousEntries: readonly LocalInventoryEntry[] = [],
     signal?: AbortSignal,
     scanOptions: LocalFullScanOptions = {}
   ): Promise<LocalFullScanResult> {
     let last: LocalFullScanResult | null = null;
-    for (let round = 0; round < this.options.fullScanRounds; round += 1) {
-      throwIfAborted(signal);
-      last = await this.scanFullRound(previousEntries, signal, scanOptions.trustMetadata === true && round === 0);
-      if (last.complete) {
-        this.policy.replaceLocalOversized(last.oversized.map((block) => block.path));
-        return last;
+    const revisionBefore = this.cacheRevision;
+    try {
+      for (let round = 0; round < this.options.fullScanRounds; round += 1) {
+        throwIfAborted(signal);
+        // Later rounds still trust exact size+mtime matches; only the re-verification slice is first-round only.
+        const trust = scanOptions.trustMetadata === true;
+        last = await this.scanFullRound(previousEntries, signal, trust, trust && round === 0 ? Math.max(0, scanOptions.reverifyBytes ?? 0) : 0);
+        if (last.complete) {
+          this.policy.replaceLocalOversized(last.oversized.map((block) => block.path));
+          return last;
+        }
+        if (round + 1 < this.options.fullScanRounds) await delay(this.options.retryDelayMs, signal);
       }
-      if (round + 1 < this.options.fullScanRounds) await delay(this.options.retryDelayMs, signal);
+    } finally {
+      if (this.cacheRevision !== revisionBefore) this.onHashCacheChanged?.();
     }
     if (!last) throw new Error("Local full scan produced no result.");
     return last;
@@ -111,6 +157,7 @@ export class LocalInventoryScanner {
     }
 
     const requestedPaths = [...requested].sort();
+    const revisionBefore = this.cacheRevision;
     const results = await mapConcurrent(requestedPaths, this.options.concurrency, async (path) => {
       throwIfAborted(signal);
       let metadata: LocalFileMetadata | null;
@@ -136,7 +183,7 @@ export class LocalInventoryScanner {
         };
       }
       return { path, hash: await this.hashStable(normalized, signal), absent: false };
-    });
+    }).finally(() => { if (this.cacheRevision !== revisionBefore) this.onHashCacheChanged?.(); });
 
     const observations: Record<string, LocalInventoryEntry | null> = Object.create(null);
     const oversized: LocalFileReadBlock[] = [];
@@ -175,7 +222,8 @@ export class LocalInventoryScanner {
   private async scanFullRound(
     previousEntries: readonly LocalInventoryEntry[],
     signal: AbortSignal | undefined,
-    trustMetadata: boolean
+    trustMetadata: boolean,
+    reverifyBytes: number
   ): Promise<LocalFullScanResult> {
     const startedAt = new Date().toISOString();
     const issues: LocalScanIssue[] = [];
@@ -198,9 +246,10 @@ export class LocalInventoryScanner {
     throwIfAborted(signal);
 
     const normalized = normalizeListing(firstListing, this.policy, issues);
+    const reverify = trustMetadata ? this.selectForReverification(normalized, reverifyBytes) : new Set<string>();
     const results = await mapConcurrent(normalized, this.options.concurrency, async (metadata) => {
       throwIfAborted(signal);
-      const cached = trustMetadata ? this.cachedEntry(metadata) : null;
+      const cached = trustMetadata && !reverify.has(metadata.path) ? this.cachedEntry(metadata) : null;
       return cached ?? await this.hashStable(metadata, signal);
     });
 
@@ -215,7 +264,11 @@ export class LocalInventoryScanner {
     }
     entries.sort((left, right) => left.path.localeCompare(right.path));
     const listed = new Set(normalized.map((item) => item.path));
-    for (const path of this.hashCache.keys()) if (!listed.has(path)) this.hashCache.delete(path);
+    for (const path of [...this.hashCache.keys()]) {
+      if (listed.has(path)) continue;
+      this.hashCache.delete(path);
+      this.cacheRevision += 1;
+    }
 
     let secondListing: LocalFileMetadata[] = [];
     let listingStable = false;
@@ -246,6 +299,25 @@ export class LocalInventoryScanner {
       startedAt,
       finishedAt: new Date().toISOString()
     };
+  }
+
+  /** Trusted files with the oldest verification, up to `budgetBytes` (at least one file when positive). */
+  private selectForReverification(listing: readonly LocalFileMetadata[], budgetBytes: number): Set<string> {
+    const selected = new Set<string>();
+    if (!(budgetBytes > 0)) return selected;
+    const candidates: Array<{ path: string; size: number; hashedAt: number }> = [];
+    for (const metadata of listing) {
+      const cached = this.hashCache.get(metadata.path);
+      if (cached && this.cachedEntry(metadata)) candidates.push({ path: metadata.path, size: metadata.size, hashedAt: cached.hashedAt });
+    }
+    candidates.sort((left, right) => left.hashedAt - right.hashedAt || left.path.localeCompare(right.path));
+    let used = 0;
+    for (const candidate of candidates) {
+      if (selected.size > 0 && used + candidate.size > budgetBytes) break;
+      selected.add(candidate.path);
+      used += candidate.size;
+    }
+    return selected;
   }
 
   private cachedEntry(metadata: LocalFileMetadata): HashResult | null {
@@ -337,6 +409,7 @@ export class LocalInventoryScanner {
             const contentHash = await sha256Hex(bytes);
             throwIfAborted(signal);
             this.hashCache.set(validAfter.path, { size: validAfter.size, mtimeMs: validAfter.mtimeMs, contentHash, hashedAt: Date.now() });
+            this.cacheRevision += 1;
             return {
               entry: { ...validAfter, contentHash },
               issue: null,

@@ -46,7 +46,7 @@ Manual and scheduled work share an operation guard. A feature-detected Web Locks
 
 ## Scheduling and performance
 
-Events move a quiet deadline, normally 1 second. The watcher coalesces exact-path reads; tree events request a full scan. Local quiet cycles flush hints before planning. Startup, resume, delete-enabled cycles, incomplete observations and the five-minute fence require complete local scans. Remote discovery uses complete recursive PROPFIND, without assuming an unsupported incremental REPORT.
+Events move a quiet deadline, normally 1 second. The watcher coalesces exact-path reads; tree events request a full scan. Local quiet cycles flush hints before planning. Startup, resume, manual and delete-enabled cycles, incomplete observations and the five-minute fence require complete local scans (a full listing; see below for which files are read). Remote discovery uses complete recursive PROPFIND, without assuming an unsupported incremental REPORT.
 
 Remote polling starts at 15 seconds and doubles toward 2 minutes after inactive cycles. Health, maintenance and throttling control backoff. New edit hints cannot shorten a retry deadline. Internal errors retain an approximately 60-second pause; a manual request can explicitly retry. One attempt owns both health preflight and execution.
 
@@ -86,7 +86,11 @@ A folder is never removed while either side still holds a file inside it; the fi
 
 ## Polling cost
 
-A remote-poll cycle may skip the recursive PROPFIND when the sync root's ETag equals the one recorded by the last authoritative scan. The shortcut is enabled per server only after `RemoteRootChangeDetector.verifyPropagation` proved that a nested create and delete both change the root ETag. It is bypassed for non-poll triggers, after a replan, after five minutes, and whenever the check fails. Locally, scans between the periodic verified ones reuse a hash when size and mtime are unchanged and the file was already stable for two seconds when hashed; startup, resume, manual runs and the five-minute fence read everything.
+A remote-poll cycle may skip the recursive PROPFIND when the sync root's ETag equals the one recorded by the last authoritative scan. The shortcut is enabled per server only after `RemoteRootChangeDetector.verifyPropagation` proved that a nested create and delete both change the root ETag. It is bypassed for non-poll triggers, after a replan, after five minutes, and whenever the check fails. The probe result, and the conditional-write probe, are remembered per server, account and folder in the device-local `server-checks-v1.json` (7 days and 24 hours respectively); a write that contradicts the conditional-write result clears it.
+
+Locally, every automatic full scan reuses a remembered hash when size and mtime are unchanged and the file was already stable for two seconds when hashed (git's index rule). The hashes persist across launches in the device-local `local-hash-cache-v1.json`, so the first sync after opening the app only reads files that changed. Each such scan also re-reads a bounded slice of trusted files, least recently verified first (2 MiB on mobile, 16 MiB on desktop), so content is re-verified over time without one sync re-reading the vault. Only the explicit "Scan local" inventory command reads every file.
+
+Opening the state store checks that every BASE object of the retained recovery generations exists with its exact size; content is verified whenever an object is read, when a transaction introduces it, and by the explicit integrity audit. After each verified checkpoint, journal records older than both retained generations are deleted (at most 500 per checkpoint), so the journal no longer grows with every commit.
 
 ## Device limits
 

@@ -47,6 +47,8 @@ export class AutoSyncScheduler {
   private nextRemotePollAtMs: number | null = null;
   private adaptiveRemotePollMs: number | null = null;
   private retryNotBeforeMs = 0;
+  /** The cycle currently in its preflight or running, so a manual request can wait for it. */
+  private inflight: Promise<AutoSyncCycleResult | null> | null = null;
   private runtime: AutoSyncRuntimeSummary = initialRuntime();
 
   constructor(private readonly options: AutoSyncSchedulerOptions) {
@@ -137,7 +139,12 @@ export class AutoSyncScheduler {
     this.scheduleNext();
   }
 
+  /**
+   * Manual sync. If an automatic cycle is already under way, wait for it and then run the manual
+   * cycle, instead of refusing; the follow-up is cheap because unchanged files are not re-read.
+   */
   async runNow(): Promise<AutoSyncCycleResult | null> {
+    for (let waits = 0; waits < 3 && this.inflight && !this.closed; waits += 1) await this.inflight.catch(() => null);
     if (this.closed) return null;
     return await this.tryRun("manual", true);
   }
@@ -187,6 +194,14 @@ export class AutoSyncScheduler {
   }
 
   private async tryRun(trigger: AutoSyncTrigger, force: boolean): Promise<AutoSyncCycleResult | null> {
+    if (this.inflight) return null;
+    const attempt = this.attemptRun(trigger, force);
+    this.inflight = attempt;
+    try { return await attempt; }
+    finally { if (this.inflight === attempt) this.inflight = null; }
+  }
+
+  private async attemptRun(trigger: AutoSyncTrigger, force: boolean): Promise<AutoSyncCycleResult | null> {
     const policy = this.normalizedPolicy();
     if ((!policy.enabled && !force) || this.running || this.attempting || this.closed) return null;
     if (this.options.isExecutionActive()) {

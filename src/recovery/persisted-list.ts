@@ -41,10 +41,25 @@ export class PersistedList<T> {
   }
 
   private async read(): Promise<T[]> {
+    // The file is replaced in two steps (remove, then rename the fresh copy into place). An app
+    // killed between them leaves only the fresh `.tmp` copy, which is complete and is used instead.
+    const primary = await this.readFile(this.path);
+    if (primary !== null) return primary;
+    const pending = await this.readFile(`${this.path}.tmp`);
+    if (pending !== null) return pending;
+    // An unreadable list is kept aside before it is ever overwritten, so its entries stay recoverable.
     try {
-      if (!await this.adapter.exists(this.path)) return [];
-      const parsed: unknown = JSON.parse(await this.adapter.read(this.path));
-      if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { entries?: unknown }).entries)) return [];
+      if (await this.adapter.exists(this.path)) await this.adapter.copy(this.path, `${this.path}.damaged-${Date.now()}`);
+    } catch { /* best effort */ }
+    return [];
+  }
+
+  /** Parsed entries, or null when the file is missing or not a valid list. */
+  private async readFile(path: string): Promise<T[] | null> {
+    try {
+      if (!await this.adapter.exists(path)) return null;
+      const parsed: unknown = JSON.parse(await this.adapter.read(path));
+      if (typeof parsed !== "object" || parsed === null || !Array.isArray((parsed as { entries?: unknown }).entries)) return null;
       const output: T[] = [];
       for (const raw of (parsed as { entries: unknown[] }).entries) {
         const entry = this.options.parse(raw);
@@ -52,7 +67,7 @@ export class PersistedList<T> {
       }
       return output.slice(-this.options.maxEntries);
     } catch {
-      return [];
+      return null;
     }
   }
 

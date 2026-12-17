@@ -3,6 +3,13 @@ import { canonicalVaultRelativePath } from "../state/durable/path";
 import type { LocalPathPolicy } from "./path-policy";
 import type { LocalFileSource } from "./source";
 import type { LocalFileMetadata } from "./types";
+import { mapConcurrent } from "./work-pool";
+
+/**
+ * Metadata requests in flight while listing. On mobile every stat crosses the native bridge, so a
+ * strictly serial walk spends most of a large vault's listing time waiting on round trips.
+ */
+const STAT_CONCURRENCY = 8;
 
 /**
  * Adapter-backed inventory source. Unlike Vault.getFiles(), this can enumerate
@@ -31,13 +38,17 @@ export class ObsidianVaultFileSource implements LocalFileSource {
         pending.push(folder);
       }
 
+      const files: string[] = [];
       for (const fileInput of [...listing.files].sort()) {
         const path = canonicalVaultRelativePath(fileInput);
         if (this.policy && !this.policy.isInScope(path)) continue;
-        const stat = await this.adapter.stat(path);
-        if (!stat || stat.type !== "file") continue;
-        output.push({ path, size: stat.size, mtimeMs: stat.mtime, ctimeMs: stat.ctime });
+        files.push(path);
       }
+      const stats = await mapConcurrent(files, STAT_CONCURRENCY, async (path) => await this.adapter.stat(path));
+      files.forEach((path, index) => {
+        const stat = stats[index];
+        if (stat && stat.type === "file") output.push({ path, size: stat.size, mtimeMs: stat.mtime, ctimeMs: stat.ctime });
+      });
     }
 
     return output.sort((left, right) => left.path.localeCompare(right.path));

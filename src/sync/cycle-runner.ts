@@ -19,8 +19,10 @@ export interface SyncCyclePort {
   flushLocalHints(): Promise<void>;
   waitForLocalInventory(): Promise<void>;
   /**
-   * `trustMetadata` lets the scan reuse hashes of files whose size and mtime are unchanged; it is
-   * only requested between the periodic fully verified scans.
+   * `trustMetadata` lets the scan reuse remembered hashes of files whose size and mtime are
+   * unchanged (git's index rule, including its racy-timestamp guard). Automatic cycles always ask
+   * for it; the port re-verifies a bounded slice of trusted files on each such scan, so content is
+   * still re-read over time without one sync re-reading the whole vault.
    */
   scanLocalFull(reason: string, options?: { trustMetadata: boolean }): Promise<boolean>;
   /** `allowCached` lets an unchanged remote be recognized with a single cheap request instead of a full scan. */
@@ -38,8 +40,11 @@ export interface SyncCyclePort {
 
 /**
  * Owns the fresh-facts → plan → guarded-execution cycle. Local events only
- * request exact-path inventory refreshes; startup, resume, delete-enabled runs,
- * and the periodic fence still perform a complete local traversal.
+ * request exact-path inventory refreshes; startup, resume, manual and
+ * delete-enabled runs, incomplete facts and the periodic fence perform a
+ * complete local traversal. That traversal lists and stats every file but
+ * only reads files whose size or mtime changed (plus a small re-verification
+ * slice), so it stays fast on phones with large vaults.
  */
 export class SyncCycleRunner {
   constructor(
@@ -61,21 +66,20 @@ export class SyncCycleRunner {
   }
 
   private async runOnce(trigger: AutoSyncTrigger, allowDeletes: boolean): Promise<AutoSyncCycleResult> {
-    // Startup, resume, manual runs, incomplete facts and the periodic fence read and hash every file.
-    const verifiedScanDue = trigger === "startup" || trigger === "foreground-resume" || trigger === "manual" ||
-      !this.port.localFactsComplete() ||
+    // Startup, resume, manual runs, incomplete facts, deletion (which must prove absence) and the
+    // periodic fence list the whole vault. Unchanged files are not read again.
+    const fullScanDue = trigger === "startup" || trigger === "foreground-resume" || trigger === "manual" ||
+      allowDeletes || !this.port.localFactsComplete() ||
       this.port.now() - this.port.lastFullLocalScanAt() >= FULL_LOCAL_RECONCILIATION_MS;
-    // Deletion needs a complete listing to prove absence, but not a re-read of unchanged files.
-    const fullScanDue = verifiedScanDue || allowDeletes;
     if (fullScanDue) {
-      if (!await this.port.scanLocalFull(`autosync-${trigger}`, { trustMetadata: !verifiedScanDue })) {
+      if (!await this.port.scanLocalFull(`autosync-${trigger}`, { trustMetadata: true })) {
         throw new Error("Local inventory is incomplete; automatic writes are paused until a complete scan succeeds.");
       }
     } else {
       await this.port.flushLocalHints();
       await this.port.waitForLocalInventory();
       if (!this.port.localFactsComplete()) {
-        if (!await this.port.scanLocalFull("autosync-incomplete-local-fallback")) {
+        if (!await this.port.scanLocalFull("autosync-incomplete-local-fallback", { trustMetadata: true })) {
           throw new Error("Local inventory is incomplete; automatic writes are paused until a complete scan succeeds.");
         }
       }

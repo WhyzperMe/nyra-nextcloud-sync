@@ -382,6 +382,13 @@ export class LocalTransactionalMutator {
     };
     const manifestPath = `${this.journalDir}/${operationId}.json`;
     await this.writeManifest(manifestPath, manifest, true);
+    // Reading the source and writing the manifest take real I/O time (seconds on a phone). Check the
+    // target again right before the rename so a file the user created meanwhile is never replaced by
+    // an adapter whose rename overwrites.
+    if (await this.adapter.exists(targetPath)) {
+      try { await this.adapter.remove(manifestPath); } catch { /* recovery keeps both files untouched */ }
+      throw new Error(`Local move precondition failed: '${targetPath}' appeared before the move; both files were kept.`);
+    }
     try {
       await this.adapter.rename(sourcePath, targetPath);
     } catch (error) {

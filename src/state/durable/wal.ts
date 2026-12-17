@@ -139,7 +139,9 @@ export class WalJournal {
       if (fileName.endsWith(".tmp")) continue;
       if (!fileName.endsWith(".wal.json")) continue;
       const match = WAL_FILE.exec(fileName);
-      if (!match || !match[1]) throw new Error(`Malformed WAL filename: ${fileName}.`);
+      // A foreign file (a sync client's conflict copy, a manual backup) is not a journal record and
+      // must not make the whole state unopenable. Real records always match the generated name.
+      if (!match || !match[1]) continue;
       const sequence = BigInt(match[1]).toString();
       const recordId = match[2];
       if (!recordId) throw new Error(`Malformed WAL record ID in filename: ${fileName}.`);
@@ -150,6 +152,22 @@ export class WalJournal {
 
     entries.sort((a, b) => compareCounters(a.sequence, b.sequence));
     return entries;
+  }
+
+  /**
+   * Deletes committed records with a sequence below `beforeSequence`, oldest first, at most `limit`.
+   * Only called once two verified recovery generations at or after `beforeSequence` exist, so the
+   * remaining journal is always a contiguous tail that recovery replays from a checkpoint.
+   */
+  async removeOlderThan(beforeSequence: string, limit: number): Promise<number> {
+    const threshold = BigInt(beforeSequence);
+    let removed = 0;
+    for (const entry of await this.index()) {
+      if (removed >= limit || BigInt(entry.sequence) >= threshold) break;
+      await this.backend.remove(`${WAL_DIR}/${entry.fileName}`);
+      removed += 1;
+    }
+    return removed;
   }
 
   async read(entry: WalFileIndexEntry): Promise<WalRecord> {
